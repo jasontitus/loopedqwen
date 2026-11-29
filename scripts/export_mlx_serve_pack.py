@@ -34,6 +34,17 @@ DEFAULT_LOOP_CONFIG = {
 }
 
 
+def write_pack_file(path: Path, text: str) -> None:
+    """Write a pack-owned file, replacing any symlink left by an older export.
+
+    Path.write_text follows symlinks, so writing to a stale link would overwrite
+    the base model's own file instead of creating the pack's copy.
+    """
+    if path.is_symlink():
+        path.unlink()
+    path.write_text(text)
+
+
 def safetensors_keys(path: Path) -> list[str]:
     with path.open("rb") as f:
         hdr_len = struct.unpack("<Q", f.read(8))[0]
@@ -376,11 +387,15 @@ def main() -> None:
 
     # Write generation_config.json with Qwen3.8 thinking-mode sampler (temperature=0.6 instead of 1.0)
     base_gen = base / "generation_config.json"
+    dst_gen = out / "generation_config.json"
     if base_gen.is_file():
         gen_cfg = json.loads(base_gen.read_text())
         if float(gen_cfg.get("temperature", 0.6)) >= 0.99:
             gen_cfg["temperature"] = 0.6
-        (out / "generation_config.json").write_text(json.dumps(gen_cfg, indent=2) + "\n")
+        write_pack_file(dst_gen, json.dumps(gen_cfg, indent=2) + "\n")
+    elif dst_gen.is_symlink():
+        # A link from an older export would keep serving the base sampler.
+        dst_gen.unlink()
 
     # Symlink adapter checkpoint
     adapter_name = "loop_adapter.safetensors"
@@ -429,7 +444,7 @@ def main() -> None:
     for k in adapter_keys:
         weight_map[k] = adapter_name
     idx["weight_map"] = weight_map
-    (out / "model.safetensors.index.json").write_text(json.dumps(idx, indent=2) + "\n")
+    write_pack_file(out / "model.safetensors.index.json", json.dumps(idx, indent=2) + "\n")
 
     omega = (
         float(args.loop_cd_omega)
@@ -460,7 +475,7 @@ def main() -> None:
         "loop_cd_ref": str(args.loop_cd_ref),
         "loop_cd_rms_match": True,
     }
-    (out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+    write_pack_file(out / "config.json", json.dumps(cfg, indent=2) + "\n")
     print(
         f"Exported mlx-serve pack -> {out} "
         f"(base={base.name}, {len(adapter_keys)} adapter tensors, T={args.num_passes}, cd_omega={omega}, mtp={has_calibrated_mtp})"
