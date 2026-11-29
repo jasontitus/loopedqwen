@@ -56,9 +56,8 @@ class ExportOverOldPackTest(unittest.TestCase):
         _write_safetensors(self.ckpt, "core_steps.0.mixer.gamma")
         self.out = root / "pack"
         self.out.mkdir()
-        # What an older export left behind: pack files linked straight to the base model.
-        for name in ("generation_config.json", "config.json", "model.safetensors.index.json"):
-            (self.out / name).symlink_to(self.base / name)
+        # What an older export left behind: generation_config.json linked to the base model.
+        (self.out / "generation_config.json").symlink_to(self.base / "generation_config.json")
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -78,6 +77,61 @@ class ExportOverOldPackTest(unittest.TestCase):
         cfg = json.loads((self.out / "config.json").read_text())
         self.assertIn("looped_qwen", cfg)
         self.assertNotIn("looped_qwen", json.loads((self.base / "config.json").read_text()))
+
+    def test_second_export_is_stable(self) -> None:
+        _export(self.base, self.ckpt, self.out)
+        first = {p.name: p.read_bytes() for p in self.out.iterdir() if not p.is_symlink()}
+        _export(self.base, self.ckpt, self.out)
+        second = {p.name: p.read_bytes() for p in self.out.iterdir() if not p.is_symlink()}
+        self.assertEqual(first, second)
+
+    def test_stale_links_into_base_are_removed(self) -> None:
+        # A drafter/ dir an older export linked before it was added to the skip list.
+        (self.base / "drafter").mkdir()
+        (self.out / "drafter").symlink_to(self.base / "drafter")
+        # A link to a base file that no longer exists.
+        (self.out / "old-shard.safetensors").symlink_to(self.base / "old-shard.safetensors")
+        _export(self.base, self.ckpt, self.out)
+        self.assertFalse((self.out / "drafter").is_symlink())
+        self.assertFalse((self.out / "old-shard.safetensors").is_symlink())
+        self.assertTrue((self.out / "tokenizer.json").is_symlink())
+
+    def test_base_without_generation_config_drops_stale_link(self) -> None:
+        (self.base / "generation_config.json").unlink()
+        _export(self.base, self.ckpt, self.out)
+        self.assertFalse((self.out / "generation_config.json").is_symlink())
+
+
+class OutDirGuardTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.base = _make_base(self.root)
+        self.ckpt = self.root / "ckpt.safetensors"
+        _write_safetensors(self.ckpt, "core_steps.0.mixer.gamma")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _assert_refused(self, out: Path) -> None:
+        before = {p.name: p.read_bytes() for p in self.base.iterdir()}
+        with self.assertRaises(subprocess.CalledProcessError) as ctx:
+            _export(self.base, self.ckpt, out)
+        self.assertIn("overlaps the base model dir", ctx.exception.stderr)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.base.iterdir()})
+        for p in self.base.iterdir():
+            self.assertFalse(p.is_symlink(), p.name)
+
+    def test_out_is_base(self) -> None:
+        self._assert_refused(self.base)
+
+    def test_out_links_to_base(self) -> None:
+        link = self.root / "pack"
+        link.symlink_to(self.base)
+        self._assert_refused(link)
+
+    def test_out_inside_base(self) -> None:
+        self._assert_refused(self.base / "pack")
 
 
 if __name__ == "__main__":
