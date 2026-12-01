@@ -41,6 +41,59 @@ def verify_block(draft, predictions, remaining, eos=()):
     return Decision(tuple(out), accepted, False, token in eos or len(out) == remaining)
 
 
+def run_speculation(first, cap, eos, block, propose, verify, snapshot, restore, replay):
+    """Greedy block decode. Cache initially excludes first; private to this run.
+
+    propose must not mutate verifier state; verify consumes input tokens and
+    returns one target argmax per input. On stop the private cache is discarded.
+    """
+    if cap < 1 or block < 1:
+        raise ValueError("invalid cap or block")
+    emitted = [first]
+    pending = first
+    rounds = proposed = accepted = replays = verifications = 0
+    proposed_pos, accepted_pos = [0]*block, [0]*block
+    while len(emitted) < cap and pending not in eos:
+        remaining = cap - len(emitted)
+        k = min(block, remaining - 1)
+        if k == 0:
+            predictions = verify([pending])
+            if len(predictions) != 1:
+                raise ValueError("invalid single-token verification shape")
+            emitted.append(int(predictions[0]))
+            verifications += 1
+            break
+        draft = list(propose(pending, k))
+        if len(draft) != k:
+            raise ValueError("drafter returned wrong number of tokens")
+        rounds += 1
+        proposed += k
+        for j in range(k):
+            proposed_pos[j] += 1
+        snap = snapshot()
+        try:
+            d = verify_block(draft, verify([pending] + draft), remaining, eos)
+        except BaseException:
+            restore(snap)
+            raise
+        verifications += 1
+        emitted.extend(d.emitted)
+        accepted += d.accepted
+        for j in range(d.accepted):
+            accepted_pos[j] += 1
+        if d.stopped:
+            break
+        if d.rejected:
+            restore(snap)
+            replay([pending] + draft[:d.accepted])
+            replays += 1
+        pending = emitted[-1]
+    return emitted, {"draft_rounds": rounds, "proposed": proposed, "accepted": accepted,
+        "accepted_by_position": accepted_pos, "proposed_by_position": proposed_pos,
+        "decode_target_calls": verifications+replays, "verification_calls": verifications,
+        "replay_calls": replays}
+
+
 def self_test():
     import itertools
     import unittest
@@ -94,6 +147,69 @@ def self_test():
                             cache = prefix + [pending] + list(draft[:d.accepted])
                             self.assertEqual(cache + [d.emitted[-1]], serial)
                         self.assertEqual(d.emitted[:d.accepted], draft[:d.accepted])
+
+        def test_full_generation_with_cache(self):
+            import random
+            def nxt(history):
+                return (sum((i+3)*v for i,v in enumerate(history)) + len(history)) % 7
+            for seed in range(12):
+                for cap in (1, 2, 5, 17, 33):
+                    for eos in (set(), {0}, {2}):
+                        for mode in ("random", "perfect", "reject"):
+                            prefix = [seed % 7, 1]
+                            cache = prefix.copy()
+                            first = nxt(prefix)
+                            expected = [first]
+                            while len(expected) < cap and expected[-1] not in eos:
+                                expected.append(nxt(prefix+expected))
+                            rng = random.Random(seed)
+                            calls = {"verify": 0, "replay": 0}
+                            def propose(pending,k):
+                                # At every round, the private verifier cache must
+                                # be exactly a serial prefix, never rejected data.
+                                self.assertEqual(cache+[pending], (prefix+expected)[:len(cache)+1])
+                                history = cache+[pending]
+                                draft = []
+                                for _ in range(k):
+                                    token = nxt(history)
+                                    if mode == "random": token = rng.randrange(7)
+                                    if mode == "reject": token = (token+1)%7
+                                    draft.append(token)
+                                    history.append(token)
+                                return draft
+                            def verify(tokens):
+                                calls["verify"] += 1
+                                out = []
+                                for token in tokens:
+                                    cache.append(token)
+                                    out.append(nxt(cache))
+                                return out
+                            def replay(tokens):
+                                calls["replay"] += 1
+                                cache.extend(tokens)
+                            def restore(snap):
+                                cache[:] = snap
+                            actual, stats = run_speculation(first,cap,eos,4,propose,verify,
+                                                            cache.copy,restore,replay)
+                            self.assertEqual(actual, expected)
+                            self.assertEqual(stats["verification_calls"], calls["verify"])
+                            self.assertEqual(stats["replay_calls"], calls["replay"])
+                            self.assertEqual(stats["decode_target_calls"], sum(calls.values()))
+                            self.assertLessEqual(stats["accepted"],stats["proposed"])
+                            if mode == "perfect": self.assertEqual(stats["replay_calls"],0)
+                            if mode == "reject": self.assertEqual(stats["accepted"],0)
+
+        def test_verify_exception_restores_cache(self):
+            cache = [1, 2]
+            def bad(tokens):
+                cache.extend(tokens)
+                raise RuntimeError("verify failed")
+            def restore(snap):
+                cache[:] = snap
+            with self.assertRaises(RuntimeError):
+                run_speculation(3, 4, set(), 2, lambda p,k:[0]*k, bad,
+                                cache.copy, restore, cache.extend)
+            self.assertEqual(cache,[1,2])
 
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(ProtocolTests))
     return result.wasSuccessful()
