@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from floodgates_protocol import draft_cache_indices, verify_block
+from floodgates_protocol import draft_cache_indices, run_speculation
 
 
 def read_data(path):
@@ -73,15 +73,40 @@ def main():
     if a.mtp_weights and not Path(a.mtp_weights).expanduser().is_file():
         p.error("MTP weights must exist locally")
 
+    from importlib.metadata import version
     import mlx.core as mx
     import mlx.nn as nn
     import mlx.optimizers as optim
     from mlx_lm import load
+    from mlx_lm.models.cache import ArraysCache, KVCache
     from looped_qwen38 import LoopConfig, LoopedQwen38
     from speculative import snapshot_cache, restore_cache
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=False)
+
+    def sha256_file(path):
+        with Path(path).open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
+    provenance = {"config": vars(a), "model_path": str(model_path.resolve()),
+                  "checkpoint_path": str(ckpt.resolve()),
+                  "checkpoint_sha256": sha256_file(ckpt),
+                  "checkpoint_metadata_sha256": sha256_file(ckpt.with_suffix(".json")),
+                  "data_sha256": sha256_file(a.data),
+                  "mlx_version": version("mlx"), "mlx_lm_version": version("mlx-lm")}
+    if (model_path / "config.json").is_file():
+        provenance["model_config_sha256"] = sha256_file(model_path / "config.json")
+    if a.mtp_weights:
+        provenance["mtp_sha256"] = sha256_file(Path(a.mtp_weights).expanduser())
+    (out / "run_config.json").write_text(json.dumps(provenance, indent=2) + "\n")
+
+    def stage(name):
+        tmp = out / "stage.tmp"
+        tmp.write_text(name + "\n")
+        tmp.replace(out / "stage.txt")
+
+    stage("loading and preflight")
     T, K = a.passes, a.block
     rng = random.Random(a.seed)
     omega = 0.0 if a.no_thinking else a.omega
@@ -126,6 +151,11 @@ def main():
         mx.eval(logits)
         return logits
 
+    def prefill_prompt(ids, cache):
+        # Identical one-chunk prefill to the existing MTP control. Prompts
+        # are bounded by --max-prompt; project only the final position.
+        return forward(ids, cache, last=True)
+
     def advance(ids, cache):
         if not ids:
             raise ValueError("cannot advance an empty sequence")
@@ -139,7 +169,7 @@ def main():
     def serial(prompt, cap):
         t0 = time.perf_counter()
         cache = model.make_loop_cache(T)
-        pending = argmax(advance(prompt, cache))
+        pending = argmax(prefill_prompt(prompt, cache))
         prefill = time.perf_counter() - t0
         emitted = [pending]
         while len(emitted) < cap and emitted[-1] not in eos:
@@ -151,6 +181,10 @@ def main():
         # Borrow only the correct physical cache slots; do not share verifier
         # core caches across passes. Snapshot and restore even on exceptions.
         selected = [cache[i] for i in layout[mode]]
+        if len(cache) != model.cache_slots(T) or len({id(c) for c in cache}) != len(cache):
+            raise RuntimeError("invalid or aliased verifier cache layout")
+        if not all(type(c) in (ArraysCache, KVCache) for c in selected):
+            raise TypeError("probe only supports audited ArraysCache/KVCache slots")
         snap = snapshot_cache(selected)
         loras = list(model._core_loras) + list(model._coda_loras)
         flags = [(l, l._active, l._p_idx, l._rem_idx, l._max_slot) for l in loras]
@@ -178,7 +212,7 @@ def main():
         # Same-shape determinism: check full next-token logits with and without
         # a discarded draft on the exact same prefix. The branch aborts on drift.
         cache = model.make_loop_cache(T)
-        pending = argmax(advance(prompt, cache))
+        pending = argmax(prefill_prompt(prompt, cache))
         snap = snapshot_cache(cache)
         control = forward([pending], cache, last=True)
         restore_cache(cache, snap)
@@ -189,6 +223,10 @@ def main():
 
     # Freeze the teacher; generate only from the training split. Both cache
     # arms use exactly the same windows, with no future tokens in the prefix.
+    first_train = next(r for r in rows if r["split"] == "train")
+    for mode in ("deep", "shallow"):
+        cache_guard(encoded[first_train["id"]], mode)
+    stage("generating teacher traces and collecting features")
     features = {"deep": [], "shallow": []}
     labels = []
     train_stats = []
@@ -205,9 +243,11 @@ def main():
         if not positions:
             continue
         cache = model.make_loop_cache(T)
-        cursor = 0
+        prefill_prompt(prompt, cache)
+        cursor = len(prompt)
         for t in positions:
-            advance(seq[cursor:t], cache)
+            if t > cursor:
+                advance(seq[cursor:t], cache)
             cursor = t
             for mode in features:
                 features[mode].append(masked_features(cache, seq[t], mode, K)[0])
@@ -262,6 +302,7 @@ def main():
         print(mode, "train loss first/last", losses[0], losses[-1], flush=True)
         return net, losses
 
+    stage("training readout adapters")
     nets, losses = {}, {}
     for mode in features:
         nets[mode], losses[mode] = fit(mode)
@@ -270,49 +311,22 @@ def main():
     def speculative(prompt, cap, mode):
         t0 = time.perf_counter()
         cache = model.make_loop_cache(T)
-        pending = argmax(advance(prompt, cache))
+        pending = argmax(prefill_prompt(prompt, cache))
         prefill = time.perf_counter()-t0
-        emitted = [pending]
-        rounds = proposed = accepted = replay = verify = 0
-        proposed_pos = [0]*K
-        accepted_pos = [0]*K
-        while len(emitted) < cap and emitted[-1] not in eos:
-            remaining = cap-len(emitted)
-            k = min(K, remaining-1)
-            if k == 0:
-                emitted.append(argmax(forward([pending], cache, last=True)))
-                verify += 1
-                break
+        def propose(pending, k):
             h = masked_features(cache, pending, mode, k)
             q = model._project_logits(nets[mode](h))
-            draft = mx.argmax(q[0], axis=-1).tolist()
-            rounds += 1
-            proposed += k
-            for j in range(k):
-                proposed_pos[j] += 1
-            snap = snapshot_cache(cache)
-            v = forward([pending] + draft, cache)
-            predictions = mx.argmax(v[0], axis=-1).tolist()
-            verify += 1
-            d = verify_block(draft, predictions, remaining, eos)
-            emitted.extend(d.emitted)
-            accepted += d.accepted
-            for j in range(d.accepted):
-                accepted_pos[j] += 1
-            if d.stopped:
-                break
-            if d.rejected:
-                # GDN states are not trimmable tokenwise. Restore ALL passes
-                # and replay only accepted tokens, never masks or rejected ones.
-                restore_cache(cache, snap)
-                advance([pending] + draft[:d.accepted], cache)
-                replay += 1
-            pending = emitted[-1]
-        return emitted, {"seconds": time.perf_counter()-t0, "prefill_seconds": prefill,
-            "draft_rounds": rounds, "proposed": proposed, "accepted": accepted,
-            "accepted_by_position": accepted_pos, "proposed_by_position": proposed_pos,
-            "decode_target_calls": verify+replay, "verification_calls": verify,
-            "replay_calls": replay}
+            return mx.argmax(q[0], axis=-1).tolist()
+
+        def verify(ids):
+            v = forward(ids, cache)
+            return mx.argmax(v[0], axis=-1).tolist()
+
+        emitted, stats = run_speculation(
+            pending, cap, eos, K, propose, verify,
+            lambda: snapshot_cache(cache), lambda snap: restore_cache(cache, snap),
+            lambda ids: advance(ids, cache))
+        return emitted, {"seconds": time.perf_counter()-t0, "prefill_seconds": prefill, **stats}
 
     def mtp(prompt, cap):
         from speculative import SpecDecodeStats, mtp_speculative_stream
@@ -329,9 +343,16 @@ def main():
     arms = {"serial": serial, "deep": lambda p,c: speculative(p,c,"deep"),
             "shallow": lambda p,c: speculative(p,c,"shallow")}
     if a.mtp_weights:
-        from speculative import attach_mtp
-        attach_mtp(model, model_dir=None, mtp_weights=str(Path(a.mtp_weights).expanduser()),
-                   freeze_pretrained=True)
+        from mlx.utils import tree_flatten
+        from speculative import attach_mtp, _strip_mtp_prefix
+        mtp_path = Path(a.mtp_weights).expanduser().resolve()
+        attach_mtp(model, model_dir=None, mtp_weights_path=mtp_path, freeze_pretrained=True)
+        raw = mx.load(str(mtp_path))
+        available = {_strip_mtp_prefix(k) or k for k in raw}
+        required = {k for k, _ in tree_flatten(model.mtp.parameters())}
+        if missing := required - available:
+            raise ValueError("MTP checkpoint missing parameters: " + ", ".join(sorted(missing)))
+        del raw
         model.eval()
         arms["mtp"] = mtp
 
@@ -340,10 +361,9 @@ def main():
 
     # Persist immutable provenance and partial results after each completed
     # prompt. No pass/fail claims until every prompt and repeat is checked.
-    report = {"status": "running", "config": vars(a), "teacher": train_stats,
+    stage("paired held-out evaluation")
+    report = {"status": "running", **provenance, "teacher": train_stats,
               "training_windows": len(labels), "losses": losses,
-              "checkpoint_sha256": hashlib.file_digest(ckpt.open("rb"), "sha256").hexdigest(),
-              "data_sha256": hashlib.sha256(Path(a.data).read_bytes()).hexdigest(),
               "cache_layout": layout, "runs": []}
 
     def save():
@@ -395,13 +415,17 @@ def main():
                 proposed = sum(v.get("proposed",0) for v in rr)
                 summary[arm]["acceptance"] = sum(v.get("accepted",0) for v in rr)/max(1,proposed)
         report["summary"] = summary
+        report["floodgates_parity"] = summary["serial"]["all_parity"] and all(
+            summary[m]["all_parity"] for m in ("deep", "shallow"))
         report["status"] = "complete" if all(v["all_parity"] for v in summary.values()) else "parity_failed"
     except BaseException as e:
         report["status"] = "failed"
         report["error"] = repr(e)
+        stage("evaluation failed")
         save()
         raise
     save()
+    stage(report["status"])
     print(json.dumps(report["summary"], indent=2))
     return 0 if report["status"] == "complete" else 2
 
