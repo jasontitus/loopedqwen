@@ -669,6 +669,32 @@ def _lora_mm_addmm(
     return (out.to(torch.float32) + delta.to(torch.float32)).to(out.dtype)
 
 
+def zero_lora_tensor_parallel_checkpoint(
+    tensors: dict[str, torch.Tensor], tp_size: int,
+) -> dict[str, torch.Tensor]:
+    """Allow replicated HC adapters under TP only when every LoRA is inactive.
+
+    Full-sized LoRA factors cannot wrap TP-local projection slices. The released
+    Phase-A Qwen4 sidecar has exactly zero B factors, so omit those identity
+    projections instead. Active or malformed factors remain explicitly blocked;
+    this is not support for arbitrary tensor-parallel LoRA checkpoints.
+    """
+    if tp_size == 1:
+        return tensors
+    factors = {k: v for k, v in tensors.items() if k.endswith('.lora_a') or k.endswith('.lora_b')}
+    for key, value in factors.items():
+        peer = key[:-1] + ('b' if key.endswith('a') else 'a')
+        if peer not in factors or value.ndim != 2 or not torch.isfinite(value).all():
+            raise ValueError(f'TP loop requires finite paired 2D LoRA factors: {key}')
+        if key.endswith('.lora_b') and torch.count_nonzero(value).item():
+            raise ValueError(f'TP loop supports zero-LoRA checkpoints only: {key}')
+    for key, value in tensors.items():
+        if key.endswith('.pass_delta') or key.endswith('.rem_delta'):
+            if not torch.isfinite(value).all():
+                raise ValueError(f'TP loop requires finite LoRA conditioning: {key}')
+    return {k: v for k, v in tensors.items() if k not in factors}
+
+
 class SlicedLoRALinear(nn.Module):
     """Wraps a frozen vLLM linear (`QKVParallelLinear`, `MergedColumnParallelLinear`,
     or `RowParallelLinear`) and adds one or more pre-folded BF16 low-rank LoRA

@@ -17,6 +17,7 @@ VLLM_LOOPED_CD_REF=first \
 vllm serve Qwen/Qwen4-35B-A3B-FP8 \
   --trust-remote-code \
   --hf-overrides '{"architectures": ["LoopedQwen4MoeForCausalLM"]}' \
+  --tokenizer-mode qwen4 \
   --engram-config '{"cpu_offload": true}' \
   --attention-config '{"indexer_kv_dtype": "fp8"}' \
   --additional-config '{"gdn_prefill_backend": "triton"}' \
@@ -27,6 +28,15 @@ vllm serve Qwen/Qwen4-35B-A3B-FP8 \
   --max-model-len 36864 \
   --no-enable-prefix-caching
 ```
+
+Select the native `qwen4` tokenizer/renderer explicitly for this Qwen4
+architecture override. On vLLM `f247de72b`, `auto` selects the generic HF
+renderer for the custom architecture and the first chat request fails with
+"default chat template is no longer allowed". The native tokenizer implements
+segment-based chat encoding and does not need a Jinja template. This flag is
+specific to Qwen4 checkpoints; retain the HF renderer for older Flash-Next
+checkpoints that supply their own HF/Jinja template. On SM80, use BF16 indexer
+KV instead of the Hopper FP8-indexer example above.
 
 ### Offline Python `vLLM` Benchmark Harness (`LLM(...)`)
 

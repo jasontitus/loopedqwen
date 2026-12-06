@@ -46,6 +46,7 @@ from .layers import (
     loop_quant_ignored_layers,
     rms_match,
     zero_loop_modules,
+    zero_lora_tensor_parallel_checkpoint,
 )
 from .loop_guards import (
     compute_thinking_token_mask,
@@ -447,11 +448,17 @@ def _build_qwen4_loop_classes(
     class _LoopedQwen4Model(BaseModelCls):
         def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
             check_vllm_loop_compilation_config(vllm_config, model_cls_name)
-            super().__init__(vllm_config=vllm_config, prefix=prefix)
             if get_tensor_model_parallel_world_size() != 1:
-                raise ValueError(f"{model_cls_name} currently requires tensor_parallel_size == 1")
+                cfg = _resolve_flash_loop_config(vllm_config)
+                if not cfg.ckpt_path:
+                    raise ValueError('TP loop requires an explicit zero-LoRA checkpoint')
+                zero_lora_tensor_parallel_checkpoint(
+                    st_torch.load_file(cfg.ckpt_path, device='cpu'),
+                    get_tensor_model_parallel_world_size(),
+                )
             if get_pp_group().world_size != 1:
                 raise ValueError(f"{model_cls_name} currently requires pipeline_parallel_size == 1")
+            super().__init__(vllm_config=vllm_config, prefix=prefix)
 
             self.loop_cfg = _resolve_flash_loop_config(vllm_config)
             self._init_loop_cfg = replace(self.loop_cfg)
@@ -549,6 +556,7 @@ def _build_qwen4_loop_classes(
             self._loop_adapters_loaded = False
             self._loras_topology_frozen = False
             self._layer_fwd_params = set(inspect.signature(self.layers[0].forward).parameters)
+            self._base_fwd_params = frozenset(inspect.signature(BaseModelCls.forward).parameters)
             self._uses_deferred_hc = "prev_block_output" in self._layer_fwd_params
 
         def _call_layer(
@@ -650,6 +658,9 @@ def _build_qwen4_loop_classes(
             allow_new = not self._loras_topology_frozen
 
             tensors = st_torch.load_file(target_ckpt, device="cpu")
+            tensors = zero_lora_tensor_parallel_checkpoint(
+                tensors, get_tensor_model_parallel_world_size(),
+            )
             T = staged_cfg.num_passes
             cs, ce = staged_cfg.core_start, staged_cfg.core_end
             total_loras = 0
@@ -846,7 +857,7 @@ def _build_qwen4_loop_classes(
         ) -> torch.Tensor | IntermediateTensors:
             T = self.loop_cfg.num_passes
             if T <= 1:
-                sup_params = inspect.signature(super().forward).parameters
+                sup_params = self._base_fwd_params
                 fwd_kw: dict[str, Any] = {}
                 if ple_input_ids is not None and "ple_input_ids" in sup_params:
                     fwd_kw["ple_input_ids"] = ple_input_ids
