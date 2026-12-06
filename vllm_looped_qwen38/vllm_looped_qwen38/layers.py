@@ -692,6 +692,9 @@ def zero_lora_tensor_parallel_checkpoint(
         if key.endswith('.pass_delta') or key.endswith('.rem_delta'):
             if not torch.isfinite(value).all():
                 raise ValueError(f'TP loop requires finite LoRA conditioning: {key}')
+    for key, value in factors.items():
+        if key.endswith('.lora_b') and factors[key[:-1] + 'a'].shape[0] != value.shape[1]:
+            raise ValueError(f'TP loop requires matching LoRA ranks: {key}')
     return {k: v for k, v in tensors.items() if k not in factors}
 
 
