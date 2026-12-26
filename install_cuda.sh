@@ -123,6 +123,7 @@ else
   BASE_MODEL="$MODEL_CHOICE"
 fi
 
+OMEGA_GIVEN="$CD_OMEGA"  # empty: the launcher takes the default for the passes it is started with
 if [[ -z "$CD_OMEGA" ]]; then
   if (( NUM_PASSES >= 3 )); then
     CD_OMEGA="0.15"
@@ -197,7 +198,7 @@ set -euo pipefail
 export HF_HUB_ENABLE_HF_TRANSFER="\${HF_HUB_ENABLE_HF_TRANSFER:-1}"
 export VLLM_LOOPED_CKPT="\${VLLM_LOOPED_CKPT:-$VARIANT}"
 export VLLM_LOOPED_NUM_PASSES="\${VLLM_LOOPED_NUM_PASSES:-$NUM_PASSES}"
-export VLLM_LOOPED_CD_OMEGA="\${VLLM_LOOPED_CD_OMEGA:-$CD_OMEGA}"
+export VLLM_LOOPED_CD_OMEGA="\${VLLM_LOOPED_CD_OMEGA:-$OMEGA_GIVEN}"
 
 MODEL="$BASE_MODEL"
 TP="$TP_SIZE"
@@ -270,6 +271,10 @@ fi
 if ! [[ "\$VLLM_LOOPED_NUM_PASSES" =~ ^[1-8]\$ ]]; then
   echo "ERROR: --passes / VLLM_LOOPED_NUM_PASSES must be an integer in 1..8, got '\$VLLM_LOOPED_NUM_PASSES'." >&2
   exit 1
+fi
+if [[ -z "\$VLLM_LOOPED_CD_OMEGA" ]]; then
+  VLLM_LOOPED_CD_OMEGA="0.15"
+  if (( VLLM_LOOPED_NUM_PASSES < 3 )); then VLLM_LOOPED_CD_OMEGA="0.0"; fi
 fi
 
 CMD=(
