@@ -277,8 +277,11 @@ fn loadLora(
 
     var b_f32 = try g.mulScalar(try g.astype(raw_b, .float32), scale);
     if (p_idx != null and rem_idx != null) {
-        const kp = try std.fmt.bufPrint(&kb, "{s}.pass_delta", .{key_prefix});
-        const kr = try std.fmt.bufPrint(&kb, "{s}.rem_delta", .{key_prefix});
+        // Both keys are in use at once, so each needs its own buffer.
+        var kb_p: [256]u8 = undefined;
+        var kb_r: [256]u8 = undefined;
+        const kp = try std.fmt.bufPrint(&kb_p, "{s}.pass_delta", .{key_prefix});
+        const kr = try std.fmt.bufPrint(&kb_r, "{s}.rem_delta", .{key_prefix});
         if (r.has(kp) and r.has(kr)) {
             const pd = try g.adopt(try r.need(kp));
             const rd = try g.adopt(try r.need(kr));
