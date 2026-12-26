@@ -79,10 +79,10 @@ class Mac:
             "LOG": str(self.log), "STANDINS": str(standins),
         }
 
-    def install(self) -> list[str]:
+    def install(self, *args: str) -> list[str]:
         self.log.write_text("")
         proc = subprocess.run(
-            ["bash", str(self.script), "--python", "--skip-models"],
+            ["bash", str(self.script), "--python", "--skip-models", *args],
             env=self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
         )
         assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -137,3 +137,49 @@ def test_second_run_finds_uv_that_is_not_on_path(mac):
     mac.install()
     assert mac.uv.exists()
     assert mac.install() == ["uv pip install"]
+
+
+@pytest.mark.parametrize("install, launch, expected", [
+    ([], [], ["3", "0.15"]),
+    ([], ["--passes", "2"], ["2", "0.0"]),
+    ([], ["--prompt", "a b", "--passes=2"], ["2", "0.0"]),
+    ([], ["--passes", "2", "--omega", "0.2"], ["2", "0.2"]),
+    (["--passes", "2"], ["--passes", "3"], ["3", "0.15"]),
+    (["--omega", "0.25"], ["--passes", "2"], ["2", "0.25"]),
+])
+def test_python_launcher_takes_the_loopcd_weight_from_the_passes(mac, install, launch, expected):
+    _python(mac.bin / "python3", "3.12.1")
+    mac.install(*install)
+    installed = mac.home / ".looped-qwen/src/scripts/run_mlx.py"
+    assert installed.is_file()  # replaced below: the real one would load a model
+    installed.write_text(
+        "import argparse\np = argparse.ArgumentParser()\np.add_argument('--passes')\np.add_argument('--omega')\n"
+        "a, _ = p.parse_known_args()\nprint(a.passes, a.omega)\n")
+    done = subprocess.run(["bash", str(mac.home / ".local/bin/looped-qwen-mlx"), *launch], env=mac.env,
+                          capture_output=True, text=True)
+    assert done.stdout.split() == expected, done.stderr
+
+
+@pytest.mark.parametrize("install, launch, expected", [
+    ([], [], "- -"),  # the pack says it
+    ([], ["--passes", "2"], "2 0.0"),
+    ([], ["chat", "--passes", "2"], "2 0.0"),
+    ([], ["--passes", "2", "--omega", "0.2"], "2 0.2"),
+    (["--passes", "2"], ["--passes", "3"], "3 0.15"),
+    (["--omega", "0.25"], ["--passes", "2"], "2 -"),  # the pack holds the weight that was asked for
+])
+def test_serve_launcher_takes_the_loopcd_weight_from_the_passes(mac, install, launch, expected):
+    _python(mac.bin / "python3", "3.12.1")
+    _exe(mac.bin / "xattr", "#!/bin/bash\n")
+    _exe(mac.bin / "mlx-serve", """#!/bin/bash
+[ "$1" != plugin ] || { echo "plugin install"; exit 0; }
+echo "${LOOPED_QWEN38_NUM_PASSES:--} ${LOOPED_QWEN38_CD_OMEGA:--}"
+""")
+    (mac.root / "src/liblooped_qwen38.dylib").write_text("")
+    mac.log.write_text("")
+    done = subprocess.run(["bash", str(mac.script), "--skip-models", "--no-browser", *install], env=mac.env,
+                          capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert done.returncode == 0, done.stdout + done.stderr
+    done = subprocess.run(["bash", str(mac.home / ".local/bin/looped-qwen"), *launch], env=mac.env,
+                          capture_output=True, text=True)
+    assert done.stdout.strip().splitlines()[-1] == expected, done.stderr

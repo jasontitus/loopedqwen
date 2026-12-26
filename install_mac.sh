@@ -125,6 +125,7 @@ fi
 
 DEFAULT_HF_BASE="ddalcu/Qwen3.8-27B-MLX-Serve-${TARGET_BITS}bit"
 
+OMEGA_GIVEN="$CD_OMEGA"  # empty: the launchers take the default for the passes they are started with
 if [[ -z "$CD_OMEGA" ]]; then
   if (( NUM_PASSES >= 3 )); then
     CD_OMEGA="0.15"
@@ -344,10 +345,22 @@ if [[ "$BACKEND" == "python" ]]; then
 #!/usr/bin/env bash
 set -euo pipefail
 export HF_HUB_ENABLE_HF_TRANSFER=1
+OMEGA="$OMEGA_GIVEN"
+if [[ -z "\$OMEGA" ]]; then
+  PASSES="$NUM_PASSES"
+  PREV=""
+  for A in "\$@"; do
+    if [[ "\$PREV" == "--passes" ]]; then PASSES="\$A"; fi
+    if [[ "\$A" == --passes=* ]]; then PASSES="\${A#*=}"; fi
+    PREV="\$A"
+  done
+  OMEGA="0.15"
+  if [[ "\$PASSES" == [12] ]]; then OMEGA="0.0"; fi
+fi
 ARGS=(
   --model "$CHOSEN_MODEL"
   --passes "$NUM_PASSES"
-  --omega "$CD_OMEGA"
+  --omega "\$OMEGA"
 )
 if [[ -n "$CACHED_CKPT" && -f "$CACHED_CKPT" ]]; then
   ARGS+=(--checkpoint "$CACHED_CKPT")
@@ -600,6 +613,11 @@ while [[ \$# -gt 0 ]]; do
   esac
 done
 
+if [[ -n "\$PASSES" && -z "\$OMEGA\${LOOPED_QWEN_CD_OMEGA:-}" && -z "$OMEGA_GIVEN" ]]; then
+  # The pack holds the weight for the passes it was made for
+  OMEGA="0.15"
+  if [[ "\$PASSES" == [12] ]]; then OMEGA="0.0"; fi
+fi
 [[ -n "\$PASSES" ]] && export LOOPED_QWEN38_NUM_PASSES="\$PASSES"
 [[ -n "\$OMEGA" ]] && export LOOPED_QWEN38_CD_OMEGA="\$OMEGA"
 [[ -n "\$CTX_SIZE" ]] && EXTRA=(--ctx-size "\$CTX_SIZE" \${EXTRA[@]+"\${EXTRA[@]}"})
