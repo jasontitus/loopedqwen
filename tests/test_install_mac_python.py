@@ -160,15 +160,19 @@ def test_python_launcher_takes_the_loopcd_weight_from_the_passes(mac, install, l
     assert done.stdout.split() == expected, done.stderr
 
 
-@pytest.mark.parametrize("install, launch, expected", [
-    ([], [], "- -"),  # the pack says it
-    ([], ["--passes", "2"], "2 0.0"),
-    ([], ["chat", "--passes", "2"], "2 0.0"),
-    ([], ["--passes", "2", "--omega", "0.2"], "2 0.2"),
-    (["--passes", "2"], ["--passes", "3"], "3 0.15"),
-    (["--omega", "0.25"], ["--passes", "2"], "2 -"),  # the pack holds the weight that was asked for
+@pytest.mark.parametrize("install, launch, env, expected", [
+    ([], [], {}, "- -"),  # the pack says it
+    ([], ["--passes", "2"], {}, "2 0.0"),
+    ([], ["chat", "--passes", "2"], {}, "2 0.0"),
+    ([], ["--passes", "2", "--omega", "0.2"], {}, "2 0.2"),
+    (["--passes", "2"], ["--passes", "3"], {}, "3 0.15"),
+    (["--omega", "0.25"], ["--passes", "2"], {}, "2 -"),  # the pack holds the weight that was asked for
+    ([], [], {"LOOPED_QWEN38_NUM_PASSES": "2"}, "2 0.0"),
+    ([], [], {"LOOPED_QWEN_NUM_PASSES": "2"}, "2 0.0"),  # the plugin reads this name too
+    ([], ["--passes", "3"], {"LOOPED_QWEN_NUM_PASSES": "2"}, "3 0.15"),
+    ([], ["--passes", "2"], {"LOOPED_QWEN_CD_OMEGA": "0.2"}, "2 -"),  # left to the plugin, which reads it
 ])
-def test_serve_launcher_takes_the_loopcd_weight_from_the_passes(mac, install, launch, expected):
+def test_serve_launcher_takes_the_loopcd_weight_from_the_passes(mac, install, launch, env, expected):
     _python(mac.bin / "python3", "3.12.1")
     _exe(mac.bin / "xattr", "#!/bin/bash\n")
     _exe(mac.bin / "mlx-serve", """#!/bin/bash
@@ -180,6 +184,6 @@ echo "${LOOPED_QWEN38_NUM_PASSES:--} ${LOOPED_QWEN38_CD_OMEGA:--}"
     done = subprocess.run(["bash", str(mac.script), "--skip-models", "--no-browser", *install], env=mac.env,
                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
     assert done.returncode == 0, done.stdout + done.stderr
-    done = subprocess.run(["bash", str(mac.home / ".local/bin/looped-qwen"), *launch], env=mac.env,
+    done = subprocess.run(["bash", str(mac.home / ".local/bin/looped-qwen"), *launch], env={**mac.env, **env},
                           capture_output=True, text=True)
     assert done.stdout.strip().splitlines()[-1] == expected, done.stderr
