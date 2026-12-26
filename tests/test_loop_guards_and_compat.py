@@ -583,7 +583,7 @@ def _test_b2_b6_hygiene_and_cli() -> dict[str, object]:
         stub_py.chmod(0o755)
         preamble = (
             f'PY_BIN="{stub_py}"\n'
-            'VARIANT="v3.1"\nNUM_PASSES="3"\nCD_OMEGA="0.15"\n'
+            'VARIANT="v3.1"\nNUM_PASSES="3"\nOMEGA_GIVEN=""\n'
             'BASE_MODEL="Qwen/Qwen3.8-27B"\nTP_SIZE="1"\nMAX_MODEL_LEN="81920"\n'
             'PORT="8000"\nHOST="0.0.0.0"\nDTYPE_STR=""\n'
         )
