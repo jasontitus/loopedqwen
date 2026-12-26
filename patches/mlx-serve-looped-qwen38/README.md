@@ -53,6 +53,8 @@ python scripts/verify_mlx_serve_parity.py --check-server --server http://127.0.0
 
 ## Verified Parity & Throughput (Apple M5 Max 128 GB, MLX 0.32.5, NAX on)
 
+> **Note (2026-12-26):** this table was measured before a fix in `looped.zig`. Until then `loadLora` never found the `pass_delta` key, so the extra core passes ran without the pass-specific rank gates described above. The `T=2` and `T=3` rows have not been measured again; step 4 above does that.
+
 | Depth | Python `B=1` | `mlx-serve` `B=1` + MTP | `mlx-serve` `conc=16` | Python `BatchGenerator B=8` | MTP Acceptance (`avg/round`) | Greedy Parity vs Python |
 |---|---:|---:|---:|---:|---:|---|
 | **`T=1`** | `16.8 tok/s` | **`37.1 tok/s`** (`2.2×`) | **`109.7 tok/s`** *(HE+)* | `46–56 tok/s` | `3.0–3.5` tok/round | **3/3 (100% bit-exact)** |
